@@ -26,7 +26,15 @@ Anthropic (Claude) driver for the togo `ai` plugin, using the Messages API.
 togo install togo-framework/ai-anthropic
 ```
 
-Set `AI_DRIVER=anthropic` and `ANTHROPIC_API_KEY=...`. Default model `claude-3-5-sonnet-latest`. Token usage is reported via `ai.Usage`. (Anthropic has no embeddings API — use `ai-openai` for `Embed`.)
+Set `AI_DRIVER=anthropic` and `ANTHROPIC_API_KEY=...`. Token usage is reported via `ai.Usage`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | (required) | sent as `x-api-key` |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | a gateway, proxy or local fake server; must be `https` (plain `http` only for localhost, because the key is sent to this address) |
+| `ANTHROPIC_MODEL` | `claude-3-5-sonnet-latest` | default model; a request's own `Model` wins |
+
+Errors carry the HTTP status and, when Anthropic's error JSON has one, its short error type (e.g. `rate_limit_error`). They never include the response body. (Anthropic has no embeddings API — use `ai-openai` for `Embed`.)
 
 MIT © ToGO
 

@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -19,24 +21,56 @@ import (
 )
 
 const (
-	endpoint     = "https://api.anthropic.com/v1/messages"
-	apiVersion   = "2023-06-01"
-	defaultModel = "claude-3-5-sonnet-latest"
+	defaultBaseURL = "https://api.anthropic.com"
+	messagesPath   = "/v1/messages"
+	apiVersion     = "2023-06-01"
+	defaultModel   = "claude-3-5-sonnet-latest"
 )
 
 func init() {
-	ai.RegisterDriver("anthropic", func(k *togo.Kernel) (ai.Provider, error) {
-		key := os.Getenv("ANTHROPIC_API_KEY")
-		if key == "" {
-			return nil, errors.New("ai-anthropic: ANTHROPIC_API_KEY not set")
-		}
-		return &provider{key: key, model: defaultModel, client: &http.Client{Timeout: 120 * time.Second}}, nil
-	})
+	ai.RegisterDriver("anthropic", func(k *togo.Kernel) (ai.Provider, error) { return fromEnv() })
+}
+
+// fromEnv builds the provider from the environment:
+//
+//	ANTHROPIC_API_KEY   required
+//	ANTHROPIC_BASE_URL  optional, default https://api.anthropic.com (a proxy, a gateway, or a local fake server in tests).
+//	                    The API key is sent to this address, so it must be https; plain http is accepted only for a loopback host.
+//	ANTHROPIC_MODEL     optional, default claude-3-5-sonnet-latest; a request's own Model still wins.
+func fromEnv() (*provider, error) {
+	key := os.Getenv("ANTHROPIC_API_KEY")
+	if key == "" {
+		return nil, errors.New("ai-anthropic: ANTHROPIC_API_KEY not set")
+	}
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")), "/")
+	if base == "" {
+		base = defaultBaseURL
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return nil, errors.New("ai-anthropic: ANTHROPIC_BASE_URL is not a valid URL")
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname())) {
+		return nil, errors.New("ai-anthropic: ANTHROPIC_BASE_URL must be https (http only for localhost)")
+	}
+	model := strings.TrimSpace(os.Getenv("ANTHROPIC_MODEL"))
+	if model == "" {
+		model = defaultModel
+	}
+	return &provider{key: key, model: model, endpoint: base + messagesPath, client: &http.Client{Timeout: 120 * time.Second}}, nil
+}
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 type provider struct {
-	key, model string
-	client     *http.Client
+	key, model, endpoint string
+	client               *http.Client
 }
 
 func (p *provider) Chat(ctx context.Context, req ai.ChatRequest) (ai.ChatResponse, error) {
@@ -65,7 +99,7 @@ func (p *provider) Chat(ctx context.Context, req ai.ChatRequest) (ai.ChatRespons
 		body["temperature"] = req.Temperature
 	}
 	buf, _ := json.Marshal(body)
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(buf))
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(buf))
 	if err != nil {
 		return ai.ChatResponse{}, err
 	}
@@ -79,7 +113,7 @@ func (p *provider) Chat(ctx context.Context, req ai.ChatRequest) (ai.ChatRespons
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode >= 300 {
-		return ai.ChatResponse{}, fmt.Errorf("ai-anthropic: %s: %s", resp.Status, string(data))
+		return ai.ChatResponse{}, statusError(resp.Status, data)
 	}
 	var out struct {
 		Content []struct {
@@ -106,6 +140,34 @@ func (p *provider) Chat(ctx context.Context, req ai.ChatRequest) (ai.ChatRespons
 		Model:   out.Model,
 		Usage:   ai.Usage{PromptTokens: out.Usage.InputTokens, CompletionTokens: out.Usage.OutputTokens, TotalTokens: out.Usage.InputTokens + out.Usage.OutputTokens},
 	}, nil
+}
+
+// statusError reports the HTTP status and, when the body is Anthropic's error JSON, its short error type
+// (for example "rate_limit_error"). It never includes the body text: the body can echo the request, and the
+// error ends up in logs and in HTTP responses of the host application.
+func statusError(status string, body []byte) error {
+	var e struct {
+		Error struct {
+			Type string `json:"type"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &e) == nil && validErrType(e.Error.Type) {
+		return fmt.Errorf("ai-anthropic: %s (%s)", status, e.Error.Type)
+	}
+	return fmt.Errorf("ai-anthropic: %s", status)
+}
+
+// validErrType accepts only a short snake_case word, so nothing free-form passes through.
+func validErrType(t string) bool {
+	if t == "" || len(t) > 40 {
+		return false
+	}
+	for _, r := range t {
+		if (r < 'a' || r > 'z') && r != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *provider) Embed(ctx context.Context, req ai.EmbedRequest) (ai.EmbedResponse, error) {
